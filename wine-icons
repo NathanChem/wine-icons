@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Gives Wine and Proton windows their program's own icon in the dock.
+
+The dock (nwg-dock-hyprland) finds a window's icon through a .desktop file named after the
+window's class. Wine windows (class "setup.exe", "game.exe") and Proton games (class
+"steam_app_<id>") have none, so the dock showed its "missing icon" picture. This watches
+Hyprland: when such a window opens, the icon is taken out of the .exe itself (its icon
+resources), saved under ~/.local/share/icons/wine-icons/, and a hidden .desktop file
+(NoDisplay, not shown in app menus) is written for that class. A .desktop file you made
+yourself is never touched (only files carrying the X-Wine-Icons marker are rewritten).
+
+Started by Hyprland (hyprland.lua). Log: ~/.cache/wine-icons.log
+Run by hand once on the windows open now:  wine-icons --once
+"""
+import io, json, os, re, socket, struct, sys, time
+
+HOME = os.path.expanduser("~")
+APPS = f"{HOME}/.local/share/applications"
+ICONS = f"{HOME}/.local/share/icons/wine-icons"
+LOG = f"{HOME}/.cache/wine-icons.log"
+MARK = "X-Wine-Icons=1"
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("%F %T ") + msg + "\n")
+
+
+# ---- the icon inside a Windows program (PE resources: RT_GROUP_ICON 14, RT_ICON 3) ----
+
+def pe_icon(path):
+    """The program's first icon group as .ico bytes, or None."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:2] != b"MZ":
+        return None
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe:pe + 4] != b"PE\0\0":
+        return None
+    nsec = struct.unpack_from("<H", data, pe + 6)[0]
+    optsize = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    ddir = opt + (112 if magic == 0x20B else 96)
+    rsrc_rva, rsrc_size = struct.unpack_from("<II", data, ddir + 2 * 8)
+    if not rsrc_rva:
+        return None
+    secs = []
+    for i in range(nsec):
+        s = opt + optsize + i * 40
+        vsize, va, rawsize, rawptr = struct.unpack_from("<IIII", data, s + 8)
+        secs.append((va, max(vsize, rawsize), rawptr))
+
+    def off(rva):
+        for va, size, raw in secs:
+            if va <= rva < va + size:
+                return rva - va + raw
+        raise ValueError("rva outside sections")
+
+    base = off(rsrc_rva)
+
+    def entries(d):
+        named, ids = struct.unpack_from("<HH", data, base + d + 12)
+        out = []
+        for i in range(named + ids):
+            name, target = struct.unpack_from("<II", data, base + d + 16 + i * 8)
+            out.append((None if name & 0x80000000 else name, target))
+        return out
+
+    def leaf(target):
+        # type -> name -> language -> data entry
+        while target & 0x80000000:
+            sub = entries(target & 0x7FFFFFFF)
+            if not sub:
+                return None
+            target = sub[0][1]
+        rva, size = struct.unpack_from("<II", data, base + target)
+        o = off(rva)
+        return data[o:o + size]
+
+    types = {i: t for i, t in entries(0) if i is not None}
+    if 14 not in types or 3 not in types:
+        return None
+    groups = entries(types[14] & 0x7FFFFFFF)
+    icons = {i: t for i, t in entries(types[3] & 0x7FFFFFFF) if i is not None}
+    if not groups:
+        return None
+    grp = leaf(groups[0][1])
+    if not grp:
+        return None
+    count = struct.unpack_from("<H", grp, 4)[0]
+    images = []
+    for i in range(count):
+        w, h, colors, _, planes, bits, size, ident = struct.unpack_from("<BBBBHHIH", grp, 6 + i * 14)
+        if ident in icons:
+            img = leaf(icons[ident])
+            if img:
+                images.append(((w, h, colors, planes, bits), img))
+    if not images:
+        return None
+    head = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    dirs, blobs = b"", b""
+    for (w, h, colors, planes, bits), img in images:
+        dirs += struct.pack("<BBBBHHII", w, h, colors, 0, planes, bits, len(img), offset)
+        blobs += img
+        offset += len(img)
+    return head + dirs + blobs
+
+
+def save_png(ico, dest):
+    from PIL import Image
+    im = Image.open(io.BytesIO(ico))
+    sizes = sorted(getattr(im, "ico", None).sizes() if hasattr(im, "ico") else [im.size])
+    im.size = sizes[-1]
+    im = im.convert("RGBA")
+    if im.size[0] < 128:
+        im = im.resize((128, 128), Image.LANCZOS)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    im.save(dest)
+
+
+# ---- which program a window belongs to ----
+
+def wine_exe(pid):
+    """The Unix path of the Windows program a Wine process runs, or None."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().split(b"\0")[0].decode("utf-8", "replace")
+    except OSError:
+        return None
+    name = re.split(r"[\\/]", cmd)[-1].lower()
+    if not name.endswith(".exe"):
+        return None
+    # The program is mapped into its process: its Unix path is in the maps.
+    try:
+        with open(f"/proc/{pid}/maps") as f:
+            for line in f:
+                p = line.split(maxsplit=5)[-1].strip() if line.count(" ") >= 5 else ""
+                if p.lower().endswith("/" + name) and os.path.isfile(p):
+                    return p
+    except OSError:
+        pass
+    return None
+
+
+def steam_icon(appid):
+    for d in ("256x256", "128x128", "64x64", "48x48", "32x32"):
+        p = f"{HOME}/.local/share/icons/hicolor/{d}/apps/steam_icon_{appid}.png"
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def handle(cls, pid, title=""):
+    if not cls or "/" in cls:
+        return
+    is_exe = cls.lower().endswith(".exe")
+    m = re.fullmatch(r"steam_app_(\d+)", cls)
+    if not (is_exe or m):
+        return
+    desk = f"{APPS}/{cls}.desktop"
+    if os.path.exists(desk):
+        with open(desk, errors="replace") as f:
+            if MARK not in f.read():
+                return               # one of your own: left alone
+        return                       # made earlier
+    # The dock also matches by StartupWMClass: one you made covers it.
+    for f in os.listdir(APPS):
+        if f.endswith(".desktop"):
+            try:
+                with open(os.path.join(APPS, f), errors="replace") as fh:
+                    if f"StartupWMClass={cls}\n" in fh.read():
+                        return
+            except OSError:
+                pass
+    icon, exe = None, wine_exe(pid)
+    if m:
+        icon = steam_icon(m.group(1))
+    if not icon and exe:
+        try:
+            ico = pe_icon(exe)
+            if ico:
+                icon = f"{ICONS}/{cls}.png"
+                save_png(ico, icon)
+        except Exception as e:
+            log(f"{cls}: no icon from {exe}: {e}")
+            icon = None
+    if not icon:
+        log(f"{cls}: no icon found (pid {pid}, exe {exe})")
+        return
+    name = title.strip() or (os.path.splitext(os.path.basename(exe))[0] if exe else cls)
+    with open(desk, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\n"
+                f"Name={name}\nIcon={icon}\nStartupWMClass={cls}\n"
+                "Exec=true\nNoDisplay=true\n" + MARK + "\n")
+    log(f"{cls}: icon {icon} (from {exe or 'Steam'})")
+
+
+def scan():
+    import subprocess
+    try:
+        cl = json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout)
+    except Exception:
+        return
+    for c in cl:
+        try:
+            handle(c.get("class", ""), c.get("pid", 0), c.get("initialTitle", ""))
+        except Exception as e:
+            log(f"{c.get('class')}: {e}")
+
+
+def main():
+    scan()
+    if "--once" in sys.argv:
+        return
+    sig = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(f"{run}/hypr/{sig}/.socket2.sock")
+    buf = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            return
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            if line.startswith(b"openwindow>>"):
+                time.sleep(0.3)       # the program finishes mapping first
+                scan()
+
+
+if __name__ == "__main__":
+    main()
